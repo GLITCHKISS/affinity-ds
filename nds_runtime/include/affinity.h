@@ -80,6 +80,10 @@ void afn_scene_tick(void);          // called per-frame from main loop
 //   - main.c calls these in a fixed order each frame
 //   - modules that aren't ported yet supply no-op stubs (see their .c file)
 // ---------------------------------------------------------------------------
+void afn_play_sound(int id);
+void afn_stop_sound(void);
+void afn_play_sfx(int smpIdx, int gain, int fifo);
+void afn_stop_sfx_sample(int smpIdx);
 void afn_audio_init(void);     // audio.c   — Phase 1
 void afn_audio_tick(void);     // audio.c   — Phase 1 (per VBlank: advance MIDI seq)
 

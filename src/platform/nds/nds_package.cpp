@@ -1,4 +1,5 @@
 #include "nds_package.h"
+#include "nds_music.h"
 
 #include <fstream>
 #include <sstream>
@@ -135,8 +136,8 @@ static bool GenerateNDSMapData(const std::string& runtimeDir,
                                 const GBACameraExport& camera,
                                 const std::vector<GBAMeshExport>& meshes,
                                 float orbitDist,
-                                const std::vector<GBASoundSampleExport>& soundSamples,
-                                const std::vector<GBASoundInstanceExport>& soundInstances,
+                                std::vector<GBASoundSampleExport> soundSamples,
+                                std::vector<GBASoundInstanceExport> soundInstances,
                                 const std::vector<GBASkyFrameExport>& skyFrames,
                                 bool ndsAntialiasing,
                                 const GBAScriptExport& script,
@@ -1919,6 +1920,8 @@ static bool GenerateNDSMapData(const std::string& runtimeDir,
         }
     }
 
+    // Work on the export copies. Repeated builds must not compound the mix.
+    const auto music = NdsMusic::prepare(soundSamples, soundInstances);
     // ---- Sound / PCM Audio Data (NDS path — hardware mixer on ARM7) ----
     // GBA-only mixer toggles (compat/hifi/lowrate/bufscale/mixpad/premix/
     // isrswap/chunked/attenuate_a/triplebuf) are NOT emitted — there is no
@@ -2036,15 +2039,23 @@ static bool GenerateNDSMapData(const std::string& runtimeDir,
             f << "    " << soundSamples[i].decayMinMs << ",\n";
         f << "};\n\n";
 
-        f << "typedef struct { int tick; u8 note; u8 vel; u8 smpIdx; u8 channel; int dur; } AfnSndNote;\n\n";
+        f << "#define AFN_MIDI_DYNAMICS 1\n";
+        f << "typedef struct { int remaining, velocity; } AfnSndFade;\n";
+        f << "static const AfnSndFade afn_snd_fades[] = {\n";
+        for (const auto& point : music.fades)
+            f << "    {" << point.remaining << "," << point.velocity << "},\n";
+        f << "};\n";
+        f << "typedef struct { int tick; u8 note, vel, smpIdx, channel; int dur, pan, fade; } AfnSndNote;\n\n";
 
         for (int i = 0; i < (int)soundInstances.size(); i++) {
             auto& inst = soundInstances[i];
             if (inst.notes.empty()) continue;
             f << "// Instance " << i << ": " << inst.name << "\n";
             f << "static const AfnSndNote afn_snd_notes_" << i << "[] = {\n";
-            for (auto& n : inst.notes) {
-                f << "    {" << n.tick << "," << n.note << "," << n.velocity << "," << n.sampleIdx << "," << n.channel << "," << n.duration << "},\n";
+            for (size_t j = 0; j < inst.notes.size(); ++j) {
+                const auto& n = inst.notes[j];
+                const auto& mix = music.notes[i][j];
+                f << "    {" << n.tick << "," << n.note << "," << n.velocity << "," << n.sampleIdx << "," << n.channel << "," << n.duration << "," << mix.pan << "," << mix.fade << "},\n";
             }
             f << "};\n";
             f << "#define AFN_SND_" << i << "_NOTE_COUNT " << inst.notes.size() << "\n";

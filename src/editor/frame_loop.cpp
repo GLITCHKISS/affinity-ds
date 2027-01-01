@@ -1165,7 +1165,8 @@ struct MidiFile {
     std::vector<MidiTrack> tracks;
     int channelBank[16] = {};   // sample bank index per MIDI channel
     int channelProgram[16];     // GM program number per channel (-1 = unset)
-    char channelName[16][48];   // display name per channel
+    char channelName[16][48] = {};   // display name per channel
+    MidiFile() { for (int& program : channelProgram) program = -1; }
     bool channelUsed[16] = {};  // whether channel has any notes
     bool channelMuted[16] = {}; // mute toggle per channel
     int channelVolume[16];      // per-channel volume 0-100 (default 100)
@@ -2540,7 +2541,7 @@ static bool ParseMidiFile(const char* path, MidiFile& out)
                 // Control Change
                 int ccNum = tp[0] & 0x7F;
                 int ccVal = tp[1] & 0x7F;
-                if (ccNum == 1) { // CC#1 = Modulation wheel
+                if (ccNum == 1 || ccNum == 7 || ccNum == 10 || ccNum == 11 || ccNum == 91) {
                     MidiCC cc;
                     cc.tick = absTick;
                     cc.channel = ch;
@@ -6419,11 +6420,16 @@ static bool SaveProject(const std::string& path)
                 fprintf(f, "ch=%d,%d,%d,%d,%s\n", ch, mf.channelBank[ch],
                     mf.channelMuted[ch] ? 1 : 0, mf.channelVolume[ch], mf.channelName[ch]);
         }
+        for (int ch = 0; ch < 16; ch++)
+            if (mf.channelUsed[ch] && mf.channelProgram[ch] >= 0)
+                fprintf(f, "program=%d,%d\n", ch, mf.channelProgram[ch]);
         // Track data
         fprintf(f, "trackCount=%d\n", (int)mf.tracks.size());
         for (int ti = 0; ti < (int)mf.tracks.size(); ti++) {
             const MidiTrack& t = mf.tracks[ti];
             fprintf(f, "track=%s,%d\n", t.name, (int)t.notes.size());
+            for (auto& cc : t.ccs)
+                fprintf(f, "cc=%d,%d,%d,%d\n", cc.tick, cc.channel, cc.cc, cc.value);
             for (auto& n : t.notes)
                 fprintf(f, "n=%d,%d,%d,%d,%d\n", n.tick, n.channel, n.note, n.velocity, n.duration);
         }
@@ -8993,6 +8999,19 @@ static bool LoadProject(const std::string& path)
                     }
                     curMidi->tracks.push_back(t);
                     curTrack = &curMidi->tracks.back();
+                }
+                else if (strncmp(line, "program=", 8) == 0) {
+                    int ch, program;
+                    if (sscanf(line + 8, "%d,%d", &ch, &program) == 2 &&
+                        ch >= 0 && ch < 16 && program >= 0 && program < 128)
+                        curMidi->channelProgram[ch] = program;
+                }
+                else if (strncmp(line, "cc=", 3) == 0 && curTrack) {
+                    MidiCC cc;
+                    if (sscanf(line + 3, "%d,%d,%d,%d", &cc.tick, &cc.channel, &cc.cc, &cc.value) == 4 &&
+                        cc.tick >= 0 && cc.channel >= 0 && cc.channel < 16 &&
+                        cc.cc >= 0 && cc.cc < 128 && cc.value >= 0 && cc.value < 128)
+                        curTrack->ccs.push_back(cc);
                 }
                 else if (strncmp(line, "n=", 2) == 0 && curTrack) {
                     MidiNote n;
@@ -16338,6 +16357,13 @@ void FrameTick(float dt)
                                         se.name = std::string(smp.name) + "_" + std::to_string(best->baseNote);
                                         se.data = best->data;
                                         se.data16 = best->data16;
+                                        if (smp.category == SmpCat_GM || smp.category == SmpCat_SF2) {
+                                            se.gmProgram = midi.channelProgram[n.channel];
+                                            // The editor can remap an imported patch to another GM instrument.
+                                            for (int p = 0; p < 128; ++p)
+                                                if (strcmp(smp.name, sGMInstrumentNames[p]) == 0)
+                                                    se.gmProgram = p;
+                                        }
                                         // Bake fineTune into rate (baseNote already handled by note rebasing).
                                         // Round to nearest instead of truncating — `(int)x` was floor'ing
                                         // up to ~1 Hz off, audible as a few cents flat on busy instruments.
@@ -16481,6 +16507,9 @@ void FrameTick(float dt)
                         ie.loopStartTick = inst.loopStartTick;
                         ie.loopEndTick = inst.loopEndTick;
                         for (auto& track : midi.tracks) {
+                            for (const auto& cc : track.ccs)
+                                if (!midi.channelMuted[cc.channel] && cc.cc != 1)
+                                    ie.controllers.push_back({cc.tick, cc.channel, cc.cc, cc.value});
                             for (auto& n : track.notes) {
                                 if (midi.channelMuted[n.channel]) continue;
                                 int bankIdx = midi.channelBank[n.channel];

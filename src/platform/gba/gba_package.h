@@ -590,6 +590,7 @@ struct GBASoundSampleExport {
     // separate so it can apply finer-precision pitch math at runtime.
     int rawSampleRate = 16384; // sample rate without fineTune baked
     int fineTuneCents = 0;     // signed cents to apply on top of rawSampleRate
+    int gmProgram = -1;        // optional GM melodic patch for NDS sample processing
 };
 
 // Sound export: a note event in a sequence
@@ -603,6 +604,10 @@ struct GBASoundNoteExport {
 };
 
 // Sound export: a complete sound instance (sequence + sample refs)
+struct SoundControllerExport {
+    int tick, channel, cc, value;
+};
+
 struct GBASoundInstanceExport {
     std::string name;
     int ticksPerBeat = 480;
@@ -631,6 +636,7 @@ struct GBASoundInstanceExport {
     bool isSfx = false;                    // true = one-shot SFX (uses afn_play_sfx)
     int sfxSampleIdx = -1;                 // exported sample index for SFX mode
     int fifoChannel = 0;                   // 0 = FIFO A, 1 = FIFO B
+    std::vector<SoundControllerExport> controllers;
 };
 
 // Sky animation frame for export

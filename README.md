@@ -28,7 +28,7 @@
 | **Blueprint Scripts** | Reusable script assets with per-instance parameters, attachable to objects and scenes |
 | **Collision System** | Pre-baked world-space collision with adaptive spatial grid, wall slide, barycentric floor height, and gravity |
 | **OAM Sprites** | 8-directional animated sprites with LOD, running alongside 3D meshes |
-| **MIDI Sound Engine** | DMA FIFO audio with SF2/DLS instruments, ARM ASM mixer, pitch bend, vibrato, and per-instance tuning |
+| **[MIDI Sound Engine](docs/NDS_MIDI.md)** | ARM7 hardware playback, SF2/DLS instruments, note dynamics, stereo pan, pitch bend, room reflections and instrument releases |
 | **SFX System** | Import WAV samples with waveform editor, trim, amplify, and one-shot playback via script nodes |
 | **Delta Time** | Decouple game speed from framerate — consistent gameplay at any FPS |
 | **Animated Skybox** | Panoramic sky with smooth scrolling and optional frame animation |

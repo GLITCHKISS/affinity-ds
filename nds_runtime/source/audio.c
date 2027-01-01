@@ -48,6 +48,10 @@ typedef struct {
     int   ageFrames;     // frames since note-on (for decay countdown)
     int   releaseFrames; // total frames in release ramp (set when releasing)
     int   releaseLeft;   // frames remaining in release; 0 = not releasing
+    int   releaseStart;
+#ifdef AFN_MIDI_DYNAMICS
+    int   fade, fadeTarget, fadeFrames;
+#endif
     int   isSfxLoop;     // 1 = looping SFX tracked for targeted stop (afn_stop_sfx_sample)
 } SndVoice;
 
@@ -86,9 +90,19 @@ static int note_to_hz(int baseHz, int noteFrom60Like, int baseNote)
 }
 
 // ---------------------------------------------------------------------------
-// Pick a free voice, or steal the oldest playing one if all busy.
-// ---------------------------------------------------------------------------
-static int alloc_voice(void)
+// Prefer the quietest tail, never a sounding sustain or looping SFX.
+static int quiet_tail(int count)
+{
+    int best = -1;
+    for (int i = 0; i < count; ++i) {
+        const SndVoice* v = &snd_voices[i];
+        if (v->handle < 0 || !v->releaseLeft || v->isSfxLoop) continue;
+        if (best < 0 || v->volHead < snd_voices[best].volHead) best = i;
+    }
+    return best;
+}
+
+static int alloc_voice(int count)
 {
     // First, reclaim any slot whose hardware channel has gone silent
     // since the last audio_tick — audio_tick only runs once per frame
@@ -96,23 +110,15 @@ static int alloc_voice(void)
     // Without mid-frame reclaim, slot count drifts and we steal active
     // sustains while channels are already free.
     unsigned int active = soundGetActiveChannels();
-    for (int i = 0; i < snd_voice_count; i++) {
+    for (int i = 0; i < count; i++) {
         if (snd_voices[i].handle >= 0 &&
             !(active & (1u << snd_voices[i].handle)))
             snd_voices[i].handle = -1;
     }
-    for (int i = 0; i < snd_voice_count; i++) {
+    for (int i = 0; i < count; i++) {
         if (snd_voices[i].handle < 0) return i;
     }
-    // All in use. Prefer voices already in their release ramp (they'd
-    // fall to silence soon anyway). If nothing is releasing, refuse to
-    // allocate — drop the new note instead of cutting an active sustain.
-    int best = -1, bestAge = -1;
-    for (int i = 0; i < snd_voice_count; i++) {
-        if (snd_voices[i].releaseLeft > 0 && snd_voices[i].ageFrames > bestAge) {
-            best = i; bestAge = snd_voices[i].ageFrames;
-        }
-    }
+    int best = quiet_tail(count);
     if (best < 0) return -1;   // every voice still actively sustaining
     if (snd_voices[best].handle >= 0) soundKill(snd_voices[best].handle);
     snd_voices[best].handle = -1;
@@ -123,7 +129,13 @@ static int alloc_voice(void)
 // Low-level: start a sample on a voice. Used by both the MIDI sequencer
 // (afn_audio_tick) and by afn_play_sfx.
 // ---------------------------------------------------------------------------
-void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
+static int sample_volume(int smpIdx, int velocity)
+{
+    int vol = (velocity * afn_pcm_vol_scale[smpIdx]) >> 8;
+    return vol > 127 ? 127 : vol;
+}
+
+static void trigger(int smpIdx, int note, int vel, int durTicks, int ch, int pan, int fade)
 {
     if (smpIdx < 0 || smpIdx >= AFN_SOUND_SAMPLE_COUNT) return;
 
@@ -145,9 +157,8 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
 
     // Volume: combine MIDI velocity (0..127) with per-sample scale (0..255).
     // libnds wants 0..127.
-    int scale = afn_pcm_vol_scale[smpIdx];
-    int vol = (vel * scale) >> 8;
-    if (vol > 127) vol = 127;
+    int vol = sample_volume(smpIdx, vel);
+    if (durTicks > 0 && vol <= 0) return;
 
     SoundFormat fmt = afn_pcm_is16[smpIdx] ? SoundFormat_16Bit : SoundFormat_8Bit;
     int loop = afn_pcm_loop[smpIdx];
@@ -162,7 +173,13 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
     // rogue extra notes the user heard echoing the real melody.
     int bytesPerSample = afn_pcm_is16[smpIdx] ? 2 : 1;
     int loopStart = loop ? afn_pcm_loop_start[smpIdx] : 0;
-    int sampleBytes = (afn_pcm_lens[smpIdx] - loopStart) * bytesPerSample;
+    int end = afn_pcm_lens[smpIdx];
+#ifdef AFN_MIDI_DYNAMICS
+    if (loop && afn_pcm_loop_end[smpIdx] > loopStart && afn_pcm_loop_end[smpIdx] < end)
+        end = afn_pcm_loop_end[smpIdx];
+#endif
+    if (loopStart < 0 || loopStart >= end) return;
+    int sampleBytes = (end - loopStart) * bytesPerSample;
     int loopWords   = (loopStart * bytesPerSample) / 4;
 
     // Fire-and-forget for SFX (durTicks <= 0): don't reserve a slot in
@@ -170,6 +187,8 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
     // them when the (one-shot) sample ends. We only track in the voice table
     // when we need pitch-bend or note-off bookkeeping (sequenced MIDI notes).
     if (durTicks <= 0) {
+        int v = loop ? alloc_voice(SND_MAX_VOICES) : -1;
+        if (loop && v < 0) return;
         int h = soundPlaySample((void*)afn_pcm_ptrs[smpIdx], fmt, sampleBytes, hz,
                         vol, 64, loop ? true : false, loopWords);
         // A LOOPING SFX never ends on its own. If we left it fire-and-forget
@@ -180,14 +199,11 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
         // it; isSfxLoop = 1 marks it for targeted stop. One-shot SFX stay
         // untracked — libnds recycles their channel when the sample ends.
         if (loop && h >= 0) {
-            int v = alloc_voice();
-            if (v >= 0) {
-                SndVoice* vc = &snd_voices[v];
-                vc->handle = h; vc->smpIdx = smpIdx; vc->channel = ch;
-                vc->note = note; vc->baseHz = baseHz; vc->noteOffTick = 0;
-                vc->volHead = vol; vc->volPeak = vol; vc->ageFrames = 0;
-                vc->releaseFrames = 0; vc->releaseLeft = 0; vc->isSfxLoop = 1;
-            }
+            SndVoice* vc = &snd_voices[v];
+            vc->handle = h; vc->smpIdx = smpIdx; vc->channel = ch;
+            vc->note = note; vc->baseHz = baseHz; vc->noteOffTick = 0;
+            vc->volHead = vol; vc->volPeak = vol; vc->ageFrames = 0;
+            vc->releaseFrames = 0; vc->releaseLeft = 0; vc->isSfxLoop = 1;
         }
         return;
     }
@@ -200,7 +216,7 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
     // dense passages where all 16 voices were busy and alloc_voice failed.
     // If no voice is available, drop the note (play nothing) rather than
     // orphan a hardware channel.
-    int v = alloc_voice();
+    int v = alloc_voice(snd_voice_count);
     if (v < 0) return;
 
     int handle = soundPlaySample(
@@ -209,12 +225,20 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
         sampleBytes,
         hz,
         vol,
-        64,                         // pan center
+        pan,
         loop ? true : false,
         loopWords
     );
 
+    if (handle < 0) return;
     SndVoice* vc = &snd_voices[v];
+#ifdef AFN_MIDI_DYNAMICS
+    vc->fade = fade;
+    vc->fadeTarget = vol;
+    vc->fadeFrames = 0;
+#else
+    (void)fade;
+#endif
     vc->handle        = handle;
     vc->smpIdx        = smpIdx;
     vc->channel       = ch;
@@ -230,6 +254,11 @@ void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
 }
 
 // ---------------------------------------------------------------------------
+void afn_trigger_sample(int smpIdx, int note, int vel, int durTicks, int ch)
+{
+    trigger(smpIdx, note, vel, durTicks, ch, 64, 0);
+}
+
 // SFX entry point (called by setActionFunc-emitted PlaySfx node bodies).
 // On NDS the 'fifo' arg is a no-op — channels are interchangeable.
 // ---------------------------------------------------------------------------
@@ -250,15 +279,10 @@ void afn_play_sfx(int smpIdx, int gain, int fifo)
             snd_voices[i].handle = -1;
     }
     if (active == 0xFFFFu) {
-        int best = -1, bestAge = -1;
-        for (int i = 0; i < SND_MAX_VOICES; i++) {
-            if (snd_voices[i].releaseLeft > 0 && snd_voices[i].ageFrames > bestAge) {
-                best = i; bestAge = snd_voices[i].ageFrames;
-            }
-        }
+        int best = quiet_tail(SND_MAX_VOICES), bestAge = -1;
         if (best < 0) {
             for (int i = 0; i < SND_MAX_VOICES; i++) {
-                if (snd_voices[i].handle >= 0 && snd_voices[i].ageFrames > bestAge) {
+                if (snd_voices[i].handle >= 0 && !snd_voices[i].isSfxLoop && snd_voices[i].ageFrames > bestAge) {
                     best = i; bestAge = snd_voices[i].ageFrames;
                 }
             }
@@ -278,6 +302,14 @@ void afn_play_sound(int instanceId)
 {
     if (instanceId < 0 || instanceId >= AFN_SOUND_INSTANCE_COUNT) return;
     if (!afn_snd_note_ptrs[instanceId] || afn_snd_note_counts[instanceId] == 0) return;
+    // Retire the previous sequence and its controller indices.
+    for (int i = 0; i < SND_MAX_VOICES; ++i) {
+        SndVoice* v = &snd_voices[i];
+        if (v->handle >= 0 && !v->isSfxLoop) {
+            soundKill(v->handle);
+            v->handle = -1;
+        }
+    }
     snd_seq_active = instanceId;
     snd_seq_tick   = 0;
     snd_seq_next   = 0;
@@ -315,7 +347,7 @@ void afn_stop_sound(void)
 void afn_stop_sfx_sample(int smpIdx)
 {
     for (int i = 0; i < SND_MAX_VOICES; i++) {
-        if (snd_voices[i].handle >= 0 && snd_voices[i].smpIdx == smpIdx) {
+        if (snd_voices[i].handle >= 0 && snd_voices[i].isSfxLoop && snd_voices[i].smpIdx == smpIdx) {
             soundKill(snd_voices[i].handle);
             snd_voices[i].handle = -1;
         }
@@ -357,25 +389,34 @@ void afn_audio_tick(void)
             vc->handle = -1;
             continue;
         }
+        if (vc->isSfxLoop) continue;
         vc->ageFrames++;
-
-        // Decay (during sustained hold). Sample decays its initial peak by
-        // decay_pct over (note duration - decay_min_ms). Computed as a
-        // simple linear ramp on volHead.
-        if (vc->releaseLeft == 0 && vc->smpIdx >= 0 && vc->smpIdx < AFN_SOUND_SAMPLE_COUNT) {
-            int decayPct = afn_pcm_decay_pct[vc->smpIdx];
-            int decayMin = afn_pcm_decay_min_ms[vc->smpIdx];
-            int decayMinF = (decayMin * 60 + 999) / 1000;
-            if (decayPct > 0 && vc->ageFrames > decayMinF) {
-                int span = vc->ageFrames - decayMinF;
-                // Drop to (1 - decayPct/100) over the next 60 frames (1s).
-                int drop = (vc->volPeak * decayPct * span) / (100 * 60);
-                int target = vc->volPeak - drop;
-                if (target < 0) target = 0;
-                if (target != vc->volHead) {
-                    vc->volHead = target;
-                    soundSetVolume(vc->handle, target);
-                }
+        if (!vc->releaseLeft) {
+            int target = vc->volHead;
+#ifdef AFN_MIDI_DYNAMICS
+            while (vc->fade && afn_snd_fades[vc->fade].remaining > 0 &&
+                   afn_snd_fades[vc->fade].remaining >= vc->noteOffTick-nowTick) {
+                int vel = (afn_snd_fades[vc->fade++].velocity * AFN_MIDI_MASTER_VOL_FIX) >> 8;
+                vc->fadeTarget = sample_volume(vc->smpIdx, vel);
+                vc->fadeFrames = 6; // 100 ms
+            }
+            if (vc->fadeFrames > 0) {
+                if (vc->fadeTarget < target)
+                    target -= (target - vc->fadeTarget + vc->fadeFrames - 1) / vc->fadeFrames;
+                --vc->fadeFrames;
+            }
+#endif
+            // Stop at the authored sustain level, even on long holds.
+            int span = vc->ageFrames - (afn_pcm_decay_min_ms[vc->smpIdx]*60 + 999)/1000;
+            if (span > 0) {
+                if (span > 60) span = 60;
+                int decay = vc->volPeak * afn_pcm_decay_pct[vc->smpIdx] * span / 6000;
+                if (target > vc->volPeak - decay) target = vc->volPeak - decay;
+            }
+            if (target < 0) target = 0;
+            if (target < vc->volHead) {
+                vc->volHead = target;
+                soundSetVolume(vc->handle, target);
             }
         }
 
@@ -390,6 +431,8 @@ void afn_audio_tick(void)
                 vc->handle = -1;
                 continue;
             }
+            if (vc->ageFrames <= 7 && rframes > 2) rframes = (rframes*78+50)/100;
+            vc->releaseStart = vc->volHead;
             vc->releaseFrames = rframes;
             vc->releaseLeft   = rframes;
         }
@@ -397,8 +440,9 @@ void afn_audio_tick(void)
         // Tick release ramp.
         if (vc->releaseLeft > 0) {
             vc->releaseLeft--;
-            int target = (vc->volHead * vc->releaseLeft) / vc->releaseFrames;
-            if (target < 0) target = 0;
+            int fraction = vc->releaseLeft * 256 / vc->releaseFrames;
+            int target = (vc->releaseStart * fraction * fraction) >> 16;
+            vc->volHead = target;
             soundSetVolume(vc->handle, target);
             if (vc->releaseLeft == 0) {
                 soundKill(vc->handle);
@@ -426,7 +470,7 @@ void afn_audio_tick(void)
             // Recompute freq on any voice for that channel
             for (int i = 0; i < SND_MAX_VOICES; i++) {
                 SndVoice* vc = &snd_voices[i];
-                if (vc->handle < 0 || vc->channel != n->channel) continue;
+                if (vc->handle < 0 || vc->isSfxLoop || vc->channel != n->channel) continue;
                 // Bend ±2 semitones; map to a multiplier in 8.8 fixed
                 int adj = 256 + (snd_pitch_bend[n->channel] * 256) / 49152;
                 if (adj < 128) adj = 128;
@@ -444,7 +488,13 @@ void afn_audio_tick(void)
 #else
             int bgmVel = n->vel;
 #endif
-            afn_trigger_sample(n->smpIdx, n->note, bgmVel, n->dur, n->channel);
+            if (bgmVel > 0 && n->dur > 0) {
+#ifdef AFN_MIDI_DYNAMICS
+                trigger(n->smpIdx, n->note, bgmVel, n->dur, n->channel, n->pan, n->fade);
+#else
+                afn_trigger_sample(n->smpIdx, n->note, bgmVel, n->dur, n->channel);
+#endif
+            }
         }
         snd_seq_next++;
     }
@@ -466,11 +516,12 @@ void afn_audio_tick(void)
             // properly instead of sustaining forever across the seam.
             for (int i = 0; i < SND_MAX_VOICES; i++) {
                 SndVoice* vc = &snd_voices[i];
-                if (vc->handle < 0 || vc->releaseLeft > 0) continue;
+                if (vc->handle < 0 || vc->isSfxLoop || vc->releaseLeft > 0) continue;
                 int relFrames = 0;
                 if (vc->smpIdx >= 0 && vc->smpIdx < AFN_SOUND_SAMPLE_COUNT)
                     relFrames = (afn_pcm_release_ms[vc->smpIdx] * 60 + 999) / 1000;
-                if (relFrames < 1) relFrames = 1;
+                if (!softFade || relFrames < 1) relFrames = 1;
+                vc->releaseStart = vc->volHead;
                 vc->releaseFrames = relFrames;
                 vc->releaseLeft   = relFrames;
                 vc->noteOffTick   = snd_seq_tick >> 8;
@@ -481,7 +532,7 @@ void afn_audio_tick(void)
         // hardware channels report idle, mark sequence done.
         int anyActive = 0;
         for (int i = 0; i < SND_MAX_VOICES; i++) {
-            if (snd_voices[i].handle >= 0) { anyActive = 1; break; }
+            if (snd_voices[i].handle >= 0 && !snd_voices[i].isSfxLoop) { anyActive = 1; break; }
         }
         if (!anyActive) snd_seq_active = -1;
     }
